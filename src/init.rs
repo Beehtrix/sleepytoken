@@ -275,8 +275,15 @@ pub fn run_init(path: &Path, yes: bool, force: bool) -> Result<()> {
 pub fn format_show(cfg: &Config, explicit: Option<&Path>) -> Result<String> {
     let wake = cfg.wake.as_deref().unwrap_or("08:00");
     validate_wake(wake)?;
+    // `run` fails on this before the night (#147); say so here too instead of `budget 0 tasks`.
+    if cfg.max_tasks == Some(0) {
+        bail!("max_tasks must be at least 1");
+    }
     if cfg.run_minutes == Some(0) {
         bail!("run_minutes in config must be at least 1");
+    }
+    if cfg.retry_minutes == Some(0) {
+        bail!("retry_minutes in config must be at least 1");
     }
 
     let path = default_config_path(explicit);
@@ -309,7 +316,14 @@ pub fn format_show(cfg: &Config, explicit: Option<&Path>) -> Result<String> {
         cfg.save_at_percent.unwrap_or(1.0),
     ));
     if let Some(picker) = &cfg.picker {
-        lines.push(format!("  {} {picker}", ui::bold("picker")));
+        // A picker that names no agent is passed over at night: the usual order picks instead.
+        let known = agents::all(cfg).iter().any(|a| &a.name == picker);
+        let note = if known {
+            String::new()
+        } else {
+            format!(" {}", ui::amber("(unknown agent, not used)"))
+        };
+        lines.push(format!("  {} {picker}{note}", ui::bold("picker")));
     }
     if let Some(url) = &cfg.notify_url {
         let note = if crate::report::valid_notify_url(url).is_some() {
@@ -512,12 +526,29 @@ mod tests {
         let bad: Config = toml::from_str("wake = \"not-a-time\"\n").unwrap();
         assert!(format_show(&bad, None).is_err());
 
+        // The same error as `run` (#147), not `budget 0 tasks`.
+        let zero: Config = toml::from_str("max_tasks = 0\n").unwrap();
+        assert_eq!(
+            format_show(&zero, None).unwrap_err().to_string(),
+            "max_tasks must be at least 1"
+        );
+        let one: Config = toml::from_str("max_tasks = 1\n").unwrap();
+        assert!(format_show(&one, None).is_ok());
+
         let zero: Config = toml::from_str("run_minutes = 0\n").unwrap();
         assert_eq!(
             format_show(&zero, None).unwrap_err().to_string(),
             "run_minutes in config must be at least 1"
         );
         let one: Config = toml::from_str("run_minutes = 1\n").unwrap();
+        assert!(format_show(&one, None).is_ok());
+        // retry_minutes = 0 would ask a limited agent again at once, all night.
+        let zero: Config = toml::from_str("retry_minutes = 0\n").unwrap();
+        assert_eq!(
+            format_show(&zero, None).unwrap_err().to_string(),
+            "retry_minutes in config must be at least 1"
+        );
+        let one: Config = toml::from_str("retry_minutes = 1\n").unwrap();
         assert!(format_show(&one, None).is_ok());
 
         let cfg: Config = toml::from_str(
@@ -565,6 +596,23 @@ daily_requests = 0
         let cfg: Config =
             toml::from_str("notify_url = \"https://ntfy.sh/my-sleepytoken\"\n").unwrap();
         assert!(!format_show(&cfg, None).unwrap().contains("ignored"));
+    }
+
+    #[test]
+    fn format_show_marks_an_unknown_picker() {
+        let line = |toml_text: &str| -> String {
+            let cfg: Config = toml::from_str(toml_text).unwrap();
+            let out = ui::shown(&format_show(&cfg, None).unwrap());
+            out.lines()
+                .find(|l| l.contains("picker"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(line("picker = \"codx\"\n").ends_with("picker codx (unknown agent, not used)"));
+        assert!(line("picker = \"codex\"\n").ends_with("picker codex"));
+        // A custom agent with a command is an agent too.
+        let custom = "picker = \"mine\"\n[agents.mine]\ncommand = [\"mine\", \"{prompt}\"]\n";
+        assert!(line(custom).ends_with("picker mine"), "{}", line(custom));
     }
 
     #[test]
